@@ -24,16 +24,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
+import xraylib.Xraylib
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
 import java.net.URL
 import java.net.URLDecoder
-import java.util.Collections
 import java.util.Locale
-import kotlin.concurrent.thread
 
 data class VlessProfile(
     val name: String,
@@ -58,9 +56,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rvProfiles: RecyclerView
 
     private val profiles = mutableListOf<VlessProfile>()
-    private val xrayLogs = Collections.synchronizedList(mutableListOf<String>())
     private var selectedIndex = -1
-    private var xrayProcess: Process? = null
     private var isConnected = false
 
     private val socksPort = 10808
@@ -194,62 +190,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startXray(profile: VlessProfile): String? {
-        stopXray()
-        xrayLogs.clear()
         return try {
             val configJson = buildXrayConfig(profile)
-            val configFile = File(filesDir, "config.json")
-            configFile.writeText(configJson)
-
-            val libDir = File(applicationInfo.nativeLibraryDir)
-            val binFile = File(libDir, "libxray.so")
-            if (!binFile.exists()) {
-                val filesList = libDir.list()?.joinToString(", ") ?: "пусто"
-                return "Файл libxray.so не найден в ${libDir.absolutePath}\nСодержимое папки: $filesList"
+            val err = Xraylib.startXray(configJson)
+            if (!err.isNullOrEmpty()) {
+                return err
             }
-
-            val pb = ProcessBuilder(binFile.absolutePath, "run", "-c", configFile.absolutePath)
-            pb.directory(filesDir)
-            pb.environment()["XRAY_LOCATION_ASSET"] = filesDir.absolutePath
-            pb.redirectErrorStream(true)
-            val proc = pb.start()
-            xrayProcess = proc
-
-            thread(isDaemon = true, name = "xray-log-reader") {
-                try {
-                    proc.inputStream.bufferedReader().forEachLine { line ->
-                        synchronized(xrayLogs) {
-                            if (xrayLogs.size >= 80) xrayLogs.removeAt(0)
-                            xrayLogs.add(line)
-                        }
-                    }
-                } catch (_: Exception) {
-                }
-            }
-
-            var ready = false
             for (i in 0 until 20) {
-                if (!proc.isAlive) break
-                if (isPortOpen(httpPort)) {
-                    ready = true
-                    break
-                }
+                if (isPortOpen(httpPort)) return null
                 Thread.sleep(100)
             }
-
-            if (proc.isAlive && ready) {
-                null
-            } else if (proc.isAlive) {
-                val logs = synchronized(xrayLogs) { xrayLogs.joinToString("\n") }.ifBlank { "нет вывода" }
-                stopXray()
-                "Xray запустился, но порт $httpPort не открылся:\n\n$logs"
-            } else {
-                Thread.sleep(100)
-                val logs = synchronized(xrayLogs) { xrayLogs.joinToString("\n") }.ifBlank { "нет вывода" }
-                val code = try { proc.exitValue() } catch (_: Exception) { -1 }
-                "Xray завершился (код $code):\n\n$logs"
-            }
-        } catch (e: Exception) {
+            Xraylib.stopXray()
+            "Xray запустился, но локальный порт $httpPort не открылся."
+        } catch (e: Throwable) {
             "Исключение: ${e.javaClass.simpleName}\n${e.message}"
         }
     }
@@ -267,9 +220,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun stopXray() {
         try {
-            xrayProcess?.destroy()
-            xrayProcess = null
-        } catch (_: Exception) {
+            Xraylib.stopXray()
+        } catch (_: Throwable) {
         }
     }
 

@@ -28,9 +28,12 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Proxy
+import java.net.Socket
 import java.net.URL
 import java.net.URLDecoder
+import java.util.Collections
 import java.util.Locale
+import kotlin.concurrent.thread
 
 data class VlessProfile(
     val name: String,
@@ -55,6 +58,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rvProfiles: RecyclerView
 
     private val profiles = mutableListOf<VlessProfile>()
+    private val xrayLogs = Collections.synchronizedList(mutableListOf<String>())
     private var selectedIndex = -1
     private var xrayProcess: Process? = null
     private var isConnected = false
@@ -191,6 +195,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun startXray(profile: VlessProfile): String? {
         stopXray()
+        xrayLogs.clear()
         return try {
             val configJson = buildXrayConfig(profile)
             val configFile = File(filesDir, "config.json")
@@ -207,19 +212,56 @@ class MainActivity : AppCompatActivity() {
             pb.directory(filesDir)
             pb.environment()["XRAY_LOCATION_ASSET"] = filesDir.absolutePath
             pb.redirectErrorStream(true)
-            xrayProcess = pb.start()
+            val proc = pb.start()
+            xrayProcess = proc
 
-            Thread.sleep(700)
-            val proc = xrayProcess
-            if (proc != null && proc.isAlive) {
+            thread(isDaemon = true, name = "xray-log-reader") {
+                try {
+                    proc.inputStream.bufferedReader().forEachLine { line ->
+                        synchronized(xrayLogs) {
+                            if (xrayLogs.size >= 80) xrayLogs.removeAt(0)
+                            xrayLogs.add(line)
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            var ready = false
+            for (i in 0 until 20) {
+                if (!proc.isAlive) break
+                if (isPortOpen(httpPort)) {
+                    ready = true
+                    break
+                }
+                Thread.sleep(100)
+            }
+
+            if (proc.isAlive && ready) {
                 null
+            } else if (proc.isAlive) {
+                val logs = synchronized(xrayLogs) { xrayLogs.joinToString("\n") }.ifBlank { "нет вывода" }
+                stopXray()
+                "Xray запустился, но порт $httpPort не открылся:\n\n$logs"
             } else {
-                val output = proc?.inputStream?.bufferedReader()?.readText()?.trim() ?: "нет вывода"
-                val code = try { proc?.exitValue() } catch (_: Exception) { -1 }
-                "Xray завершился (код $code):\n\n$output"
+                Thread.sleep(100)
+                val logs = synchronized(xrayLogs) { xrayLogs.joinToString("\n") }.ifBlank { "нет вывода" }
+                val code = try { proc.exitValue() } catch (_: Exception) { -1 }
+                "Xray завершился (код $code):\n\n$logs"
             }
         } catch (e: Exception) {
             "Исключение: ${e.javaClass.simpleName}\n${e.message}"
+        }
+    }
+
+    private fun isPortOpen(port: Int): Boolean {
+        return try {
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress("127.0.0.1", port), 150)
+            }
+            true
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -299,7 +341,12 @@ class MainActivity : AppCompatActivity() {
     private fun parseMultiple(raw: String): List<VlessProfile> {
         val text = if (!raw.contains("vless://")) {
             try {
-                String(Base64.decode(raw.trim(), Base64.DEFAULT))
+                var clean = raw.replace("\\s".toRegex(), "")
+                    .replace('-', '+')
+                    .replace('_', '/')
+                val rem = clean.length % 4
+                if (rem != 0) clean += "=".repeat(4 - rem)
+                String(Base64.decode(clean, Base64.DEFAULT))
             } catch (e: Exception) {
                 raw
             }
@@ -325,8 +372,8 @@ class MainActivity : AppCompatActivity() {
                 uri.getQueryParameter(key)?.let { params[key] = it }
             }
 
-            val security = params["security"] ?: "none"
-            val network = params["type"] ?: "tcp"
+            val security = params["security"]?.takeIf { it.isNotEmpty() } ?: "none"
+            val network = params["type"]?.takeIf { it.isNotEmpty() } ?: "tcp"
 
             VlessProfile(name, host, port, uuid, security, network, uriStr, params)
         } catch (e: Exception) {
@@ -337,11 +384,8 @@ class MainActivity : AppCompatActivity() {
     private fun buildXrayConfig(p: VlessProfile): String {
         val root = JSONObject()
 
-        val log = JSONObject().put("loglevel", "warning")
-        root.put("log", log)
-
-        val dns = JSONObject().put("servers", JSONArray().put("1.1.1.1").put("8.8.8.8"))
-        root.put("dns", dns)
+        root.put("log", JSONObject().put("loglevel", "warning"))
+        root.put("dns", JSONObject().put("servers", JSONArray().put("1.1.1.1").put("8.8.8.8")))
 
         val inbounds = JSONArray()
             .put(
@@ -363,9 +407,11 @@ class MainActivity : AppCompatActivity() {
 
         val user = JSONObject()
             .put("id", p.uuid)
-            .put("encryption", p.params["encryption"] ?: "none")
+            .put("encryption", p.params["encryption"]?.takeIf { it.isNotEmpty() } ?: "none")
         val flow = p.params["flow"]
-        if (!flow.isNullOrEmpty()) user.put("flow", flow)
+        if (!flow.isNullOrEmpty() && (p.network == "tcp" || p.network == "raw")) {
+            user.put("flow", flow)
+        }
 
         val vnext = JSONArray().put(
             JSONObject()
@@ -378,31 +424,42 @@ class MainActivity : AppCompatActivity() {
             .put("network", p.network)
             .put("security", p.security)
 
+        val fp = p.params["fp"]?.takeIf { it.isNotEmpty() } ?: "chrome"
+
         if (p.security == "reality") {
             streamSettings.put(
                 "realitySettings",
                 JSONObject()
                     .put("serverName", p.params["sni"] ?: "")
-                    .put("fingerprint", p.params["fp"] ?: "chrome")
+                    .put("fingerprint", fp)
                     .put("publicKey", p.params["pbk"] ?: "")
                     .put("shortId", p.params["sid"] ?: "")
-                    .put("spiderX", p.params["spx"] ?: "/")
+                    .put("spiderX", p.params["spx"]?.takeIf { it.isNotEmpty() } ?: "/")
             )
         } else if (p.security == "tls") {
-            streamSettings.put(
-                "tlsSettings",
-                JSONObject()
-                    .put("serverName", p.params["sni"] ?: p.address)
-                    .put("fingerprint", p.params["fp"] ?: "chrome")
-            )
+            val tls = JSONObject()
+                .put("serverName", p.params["sni"]?.takeIf { it.isNotEmpty() } ?: p.address)
+                .put("fingerprint", fp)
+            p.params["alpn"]?.takeIf { it.isNotEmpty() }?.let { alpnStr ->
+                val arr = JSONArray()
+                alpnStr.split(",").map { it.trim() }.filter { it.isNotEmpty() }.forEach { arr.put(it) }
+                if (arr.length() > 0) tls.put("alpn", arr)
+            }
+            streamSettings.put("tlsSettings", tls)
         }
 
         when (p.network) {
             "xhttp", "splithttp" -> {
                 val xhttp = JSONObject()
-                    .put("path", p.params["path"] ?: "/")
+                    .put("path", p.params["path"]?.takeIf { it.isNotEmpty() } ?: "/")
                 p.params["host"]?.takeIf { it.isNotEmpty() }?.let { xhttp.put("host", it) }
                 p.params["mode"]?.takeIf { it.isNotEmpty() }?.let { xhttp.put("mode", it) }
+                p.params["extra"]?.takeIf { it.isNotEmpty() }?.let { extraStr ->
+                    try {
+                        xhttp.put("extra", JSONObject(extraStr))
+                    } catch (_: Exception) {
+                    }
+                }
                 streamSettings.put("xhttpSettings", xhttp)
             }
             "grpc" -> {
@@ -414,12 +471,12 @@ class MainActivity : AppCompatActivity() {
                 )
             }
             "httpupgrade" -> {
-                val hu = JSONObject().put("path", p.params["path"] ?: "/")
+                val hu = JSONObject().put("path", p.params["path"]?.takeIf { it.isNotEmpty() } ?: "/")
                 p.params["host"]?.takeIf { it.isNotEmpty() }?.let { hu.put("host", it) }
                 streamSettings.put("httpupgradeSettings", hu)
             }
             "ws" -> {
-                val ws = JSONObject().put("path", p.params["path"] ?: "/")
+                val ws = JSONObject().put("path", p.params["path"]?.takeIf { it.isNotEmpty() } ?: "/")
                 p.params["host"]?.takeIf { it.isNotEmpty() }?.let {
                     ws.put("headers", JSONObject().put("Host", it))
                 }

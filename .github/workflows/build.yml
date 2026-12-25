@@ -24,7 +24,7 @@ jobs:
         working-directory: xray-src
         run: |
           mkdir -p ../app/src/main/jniLibs/arm64-v8a
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o ../app/src/main/jniLibs/arm64-v8a/libxray.so -trimpath -ldflags "-s -w -buildid=" ./main
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -buildmode=pie -o ../app/src/main/jniLibs/arm64-v8a/libxray.so -trimpath -ldflags "-s -w -buildid=" ./main
 
       - name: Create gradle.properties
         run: |

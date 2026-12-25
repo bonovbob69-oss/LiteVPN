@@ -357,20 +357,16 @@ class MainActivity : AppCompatActivity() {
             )
         root.put("inbounds", inbounds)
 
-        val user = JSONObject()
+        val settings = JSONObject()
+            .put("address", p.address)
+            .put("port", p.port)
             .put("id", p.uuid)
             .put("encryption", p.params["encryption"]?.takeIf { it.isNotEmpty() } ?: "none")
+
         val flow = p.params["flow"]
         if (!flow.isNullOrEmpty() && (p.network == "tcp" || p.network == "raw")) {
-            user.put("flow", flow)
+            settings.put("flow", flow)
         }
-
-        val vnext = JSONArray().put(
-            JSONObject()
-                .put("address", p.address)
-                .put("port", p.port)
-                .put("users", JSONArray().put(user))
-        )
 
         val streamSettings = JSONObject()
             .put("network", p.network)
@@ -439,7 +435,7 @@ class MainActivity : AppCompatActivity() {
         val outbound = JSONObject()
             .put("tag", "proxy")
             .put("protocol", "vless")
-            .put("settings", JSONObject().put("vnext", vnext))
+            .put("settings", settings)
             .put("streamSettings", streamSettings)
 
         root.put("outbounds", JSONArray().put(outbound))

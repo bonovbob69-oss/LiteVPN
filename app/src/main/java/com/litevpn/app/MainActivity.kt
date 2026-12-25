@@ -1,5 +1,6 @@
 package com.litevpn.app
 
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
@@ -13,12 +14,12 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -160,8 +161,8 @@ class MainActivity : AppCompatActivity() {
         tvStatus.text = "Запуск Xray (${profile.name})..."
 
         lifecycleScope.launch {
-            val started = withContext(Dispatchers.IO) { startXray(profile) }
-            if (started) {
+            val error = withContext(Dispatchers.IO) { startXray(profile) }
+            if (error == null) {
                 isConnected = true
                 updateConnectButtonStyle(true)
                 tvStatus.text = "Xray активен • HTTP :$httpPort / SOCKS :$socksPort"
@@ -170,26 +171,55 @@ class MainActivity : AppCompatActivity() {
                 isConnected = false
                 updateConnectButtonStyle(false)
                 tvStatus.text = "Ошибка запуска Xray"
+                showErrorDialog(error)
             }
         }
     }
 
-    private fun startXray(profile: VlessProfile): Boolean {
+    private fun showErrorDialog(errorText: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Причина ошибки Xray")
+            .setMessage(errorText)
+            .setPositiveButton("Копировать") { _, _ ->
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("xray_error", errorText))
+                Toast.makeText(this, "Лог скопирован", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Закрыть", null)
+            .show()
+    }
+
+    private fun startXray(profile: VlessProfile): String? {
         stopXray()
         return try {
             val configJson = buildXrayConfig(profile)
             val configFile = File(filesDir, "config.json")
             configFile.writeText(configJson)
 
-            val binPath = "${applicationInfo.nativeLibraryDir}/libxray.so"
-            val pb = ProcessBuilder(binPath, "run", "-c", configFile.absolutePath)
+            val libDir = File(applicationInfo.nativeLibraryDir)
+            val binFile = File(libDir, "libxray.so")
+            if (!binFile.exists()) {
+                val filesList = libDir.list()?.joinToString(", ") ?: "пусто"
+                return "Файл libxray.so не найден в ${libDir.absolutePath}\nСодержимое папки: $filesList"
+            }
+
+            val pb = ProcessBuilder(binFile.absolutePath, "run", "-c", configFile.absolutePath)
+            pb.directory(filesDir)
+            pb.environment()["XRAY_LOCATION_ASSET"] = filesDir.absolutePath
             pb.redirectErrorStream(true)
             xrayProcess = pb.start()
 
-            Thread.sleep(600)
-            xrayProcess?.isAlive == true
+            Thread.sleep(700)
+            val proc = xrayProcess
+            if (proc != null && proc.isAlive) {
+                null
+            } else {
+                val output = proc?.inputStream?.bufferedReader()?.readText()?.trim() ?: "нет вывода"
+                val code = try { proc?.exitValue() } catch (_: Exception) { -1 }
+                "Xray завершился (код $code):\n\n$output"
+            }
         } catch (e: Exception) {
-            false
+            "Исключение: ${e.javaClass.simpleName}\n${e.message}"
         }
     }
 
